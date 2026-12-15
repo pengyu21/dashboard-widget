@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QHBoxLa
                                QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.0.1"                  # release.py 가 올린다 (직접 고치지 말 것)
+VERSION = "1.0.2"                  # release.py 가 올린다 (직접 고치지 말 것)
 APP_NAME = "통합 대시보드 위젯"
 APP_ID = "HubWidget"
 EXE_NAME = "HubWidget.exe"
@@ -911,6 +911,7 @@ class Widget(QObject):
         self.busy = False
         self.told: dict[str, str] = {}      # 대시보드별로 마지막에 알린 단계
         self.pending: dict[str, int] = {}   # '확인 필요' 가 몇 번째 이어지는지
+        self.alarm: set[str] = set()        # 트레이를 깜빡이게 하는 문제 (풀리거나 메뉴에서 멈출 때까지)
         self.toast_url = ""
         self.tucked = False
         self.covered = False
@@ -983,6 +984,8 @@ class Widget(QObject):
             return a
         add("통합 대시보드 열기", lambda: self.open_url(self.cfg["url"]))
         add("지금 다시 점검", lambda: self.refresh(True))
+        self.act_mute = add("이번 깜빡임 멈추기", self.mute)
+        self.act_mute.setEnabled(False)
         m.addSeparator()
         self.act_visible = add("아이콘 바 보이기", lambda on: self.set_opt("visible", on), self.cfg["visible"])
         self.act_autohide = add("가장자리에 자동 숨김", lambda on: self.set_opt("autohide", on), self.cfg["autohide"])
@@ -1018,7 +1021,7 @@ class Widget(QObject):
     def set_opt(self, key: str, value) -> None:
         self.cfg[key] = value
         if key == "visible" and not value:
-            self.stop_flash()               # 바를 보고 나서 넣은 것이니 깜빡임도 멈춘다
+            self.bar.flashing.clear()       # 바를 보고 나서 넣은 것이니 바의 깜빡임은 멈춘다 (트레이는 계속)
         save_config(self.cfg)
         self.tucked = False
         self.left_at = time.monotonic()
@@ -1042,16 +1045,20 @@ class Widget(QObject):
             self.act_visible.toggle()
 
     def on_toast_click(self) -> None:
-        self.stop_flash()
+        self.bar.flashing.clear()
         self.open_url(self.toast_url)
 
-    def stop_flash(self) -> None:
+    def mute(self) -> None:
+        """지금 있는 문제로는 더 깜빡이지 않는다. 새 문제가 생기거나 더 나빠지면 다시 깜빡인다."""
+        self.alarm.clear()
         self.bar.flashing.clear()
+        self.bar.update()
         self.paint_tray()
 
     def paint_tray(self) -> None:
-        """봐야 할 문제가 남아 있으면 트레이 아이콘도 바와 같은 박자로 깜빡인다."""
-        blink = self.bar.flashing and self.bar.overall in ("warn", "bad") and not self.bar.flash_on
+        """문제가 풀릴 때까지 트레이 아이콘을 깜빡인다. 바의 아이콘과 달리 마우스를 올려도 멈추지 않는다."""
+        self.act_mute.setEnabled(bool(self.alarm))
+        blink = self.alarm and self.bar.overall in ("warn", "bad") and not self.bar.flash_on
         icon = self.tray_icons[1 if blink else 0]
         if icon is not self.tray_now:
             self.tray_now = icon
@@ -1146,7 +1153,7 @@ class Widget(QObject):
         if self.bar.busy:
             self.bar.spin = (self.bar.spin + 30) % 360
             self.bar.update()
-        if self.ticks % 5 == 0 and self.bar.flashing:
+        if self.ticks % 5 == 0 and (self.bar.flashing or self.alarm):
             self.bar.flash_on = not self.bar.flash_on
             self.bar.update()
             self.paint_tray()
@@ -1163,8 +1170,7 @@ class Widget(QObject):
         if self.bar.dragging or self.menu.isVisible():
             return
         if isinstance(part, int):
-            self.bar.flashing.discard(self.bar.services[part].get("id"))   # 봤으면 깜빡임 멈춤
-            self.paint_tray()
+            self.bar.flashing.discard(self.bar.services[part].get("id"))   # 봤으면 바의 깜빡임 멈춤
         self.draw_fly(part)
 
     def draw_fly(self, part) -> None:
@@ -1235,8 +1241,10 @@ class Widget(QObject):
             self.told[sid] = level
             if level == "ok":
                 self.bar.flashing.discard(sid)
-            else:
+                self.alarm.discard(sid)
+            elif not (prev == "bad" and level == "warn"):   # 나아진 것으로는 다시 깜빡이지 않는다
                 self.bar.flashing.add(sid)
+                self.alarm.add(sid)
             news.append(s)
         if not news:
             return
