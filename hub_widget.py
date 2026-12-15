@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QHBoxLa
                                QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.0.0"                  # release.py 가 올린다 (직접 고치지 말 것)
+VERSION = "1.0.1"                  # release.py 가 올린다 (직접 고치지 말 것)
 APP_NAME = "통합 대시보드 위젯"
 APP_ID = "HubWidget"
 EXE_NAME = "HubWidget.exe"
@@ -98,7 +98,7 @@ def log(msg: str) -> None:
 
 # ── 설정 ────────────────────────────────────────────────────────────
 DEFAULTS = {"url": "", "side": "left", "screen": "", "screen_at": None, "y": 0.5, "visible": True,
-            "autohide": False, "notify": True}
+            "autohide": False, "notify": True, "min_told": False}
 
 
 def load_config() -> dict:
@@ -344,14 +344,23 @@ def draw_badge(p: QPainter, rect: QRectF, level: str, text: str = "", ring: str 
     p.drawText(rect, Qt.AlignCenter, text or LEVEL[level]["mark"])
 
 
-def status_icon(level: str, text: str = "") -> QIcon:
+def status_icon(level: str, text: str = "", inverted: bool = False) -> QIcon:
+    """inverted = 깜빡일 때 번갈아 보이는 그림 (흰 바탕에 색 테두리·숫자)"""
     icon = QIcon()
     for size in (16, 20, 24, 32, 48, 64):
         pm = QPixmap(size, size)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
-        draw_badge(p, QRectF(0.5, 0.5, size - 1, size - 1), level, text)
+        rect = QRectF(0.5, 0.5, size - 1, size - 1)
+        draw_badge(p, rect, level, text)
+        if inverted:
+            edge = max(1.5, size / 10)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#fff"))
+            p.drawEllipse(rect.adjusted(edge, edge, -edge, -edge))
+            p.setPen(QColor(LEVEL[level]["color"]))
+            p.drawText(rect, Qt.AlignCenter, text or LEVEL[level]["mark"])
         p.end()
         icon.addPixmap(pm)
     return icon
@@ -650,8 +659,10 @@ class Flyout(QWidget):
 # ── 아이콘 바 ────────────────────────────────────────────────────────
 class Bar(QWidget):
     W, TILE, GAP, TOP = 54, 38, 9, 52
-    hovered = Signal(object)               # 'all' · 'refresh' · 대시보드 번호 · None
-    clicked = Signal(object)               # 'all' · 'refresh' · 대시보드 번호
+    REFRESH_H, MIN_H = 30, 30              # 맨 아래 두 단추(다시 점검 · 최소화)의 높이
+    TIPS = {"refresh": "지금 다시 점검", "min": "최소화 (트레이로 들어감)"}
+    hovered = Signal(object)               # 'all' · 'refresh' · 'min' · 대시보드 번호 · None
+    clicked = Signal(object)               # 'all' · 'refresh' · 'min' · 대시보드 번호
     moved = Signal()
     menu_wanted = Signal(QPoint)
 
@@ -672,7 +683,7 @@ class Bar(QWidget):
         self.resize_for(8)
 
     def resize_for(self, n: int) -> None:
-        self.setFixedSize(self.W, self.TOP + n * (self.TILE + self.GAP) + 34)
+        self.setFixedSize(self.W, self.TOP + n * (self.TILE + self.GAP) + self.REFRESH_H + self.MIN_H)
 
     def tile_rect(self, i: int) -> QRect:
         return QRect((self.W - self.TILE) // 2, self.TOP + i * (self.TILE + self.GAP), self.TILE, self.TILE)
@@ -682,7 +693,9 @@ class Bar(QWidget):
             return None
         if pos.y() < self.TOP - 4:
             return "all"
-        if pos.y() > self.height() - 34:
+        if pos.y() >= self.height() - self.MIN_H:
+            return "min"
+        if pos.y() >= self.height() - self.MIN_H - self.REFRESH_H:
             return "refresh"
         i = (pos.y() - self.TOP + self.GAP // 2) // (self.TILE + self.GAP)
         return i if 0 <= i < len(self.services) else None
@@ -723,9 +736,17 @@ class Bar(QWidget):
             p.drawText(r, Qt.AlignCenter, icon)
             draw_badge(p, QRectF(r.right() - 11, r.bottom() - 11, 15, 15), level, ring="#141a26")
 
+        # 최소화 단추
+        y = self.height() - self.MIN_H
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 60 if self.hot == "min" else 26))
+        p.drawRoundedRect(QRectF(self.W / 2 - 17, y + 2, 34, 20), 6, 6)
+        p.setBrush(QColor(255, 255, 255, 255 if self.hot == "min" else 190))
+        p.drawRoundedRect(QRectF(self.W / 2 - 6, y + 11, 12, 2.4), 1.2, 1.2)
+
         p.setPen(QColor(255, 255, 255, 235 if self.hot == "refresh" else 150))
         p.setFont(ui_font(17, True))
-        p.translate(self.W / 2, self.height() - 19)
+        p.translate(self.W / 2, y - self.REFRESH_H / 2)
         if self.busy:
             p.rotate(self.spin)
         p.drawText(QRectF(-14, -14, 28, 28), Qt.AlignCenter, "↻")
@@ -733,6 +754,7 @@ class Bar(QWidget):
     def set_hot(self, part) -> None:
         if part != self.hot:
             self.hot = part
+            self.setToolTip(self.TIPS.get(part, ""))
             self.update()
             self.hovered.emit(part)
 
@@ -904,11 +926,13 @@ class Widget(QObject):
         self.slide.setDuration(160)
         self.slide.setEasingCurve(QEasingCurve.OutCubic)
 
-        self.tray = QSystemTrayIcon(status_icon("none"))
+        self.tray_icons = (status_icon("none"), status_icon("none"))   # 평소 · 깜빡일 때
+        self.tray = QSystemTrayIcon(self.tray_icons[0])
         self.menu = self.build_menu()
         self.tray.setContextMenu(self.menu)
+        self.tray_now = None
         self.tray.activated.connect(self.on_tray)
-        self.tray.messageClicked.connect(lambda: self.open_url(self.toast_url))
+        self.tray.messageClicked.connect(self.on_toast_click)
         self.tray.show()
         self.bar.menu_wanted.connect(self.on_menu)
 
@@ -993,6 +1017,8 @@ class Widget(QObject):
 
     def set_opt(self, key: str, value) -> None:
         self.cfg[key] = value
+        if key == "visible" and not value:
+            self.stop_flash()               # 바를 보고 나서 넣은 것이니 깜빡임도 멈춘다
         save_config(self.cfg)
         self.tucked = False
         self.left_at = time.monotonic()
@@ -1014,6 +1040,29 @@ class Widget(QObject):
     def on_tray(self, reason) -> None:
         if reason == QSystemTrayIcon.Trigger:
             self.act_visible.toggle()
+
+    def on_toast_click(self) -> None:
+        self.stop_flash()
+        self.open_url(self.toast_url)
+
+    def stop_flash(self) -> None:
+        self.bar.flashing.clear()
+        self.paint_tray()
+
+    def paint_tray(self) -> None:
+        """봐야 할 문제가 남아 있으면 트레이 아이콘도 바와 같은 박자로 깜빡인다."""
+        blink = self.bar.flashing and self.bar.overall in ("warn", "bad") and not self.bar.flash_on
+        icon = self.tray_icons[1 if blink else 0]
+        if icon is not self.tray_now:
+            self.tray_now = icon
+            self.tray.setIcon(icon)
+
+    def minimize(self) -> None:
+        self.act_visible.setChecked(False)
+        if not self.cfg["min_told"]:        # 어디로 갔는지 처음 한 번만 알려 준다
+            self.cfg["min_told"] = True
+            save_config(self.cfg)
+            self.say("트레이로 들어갔습니다. 트레이 아이콘을 누르면 다시 나옵니다.")
 
     def show_again(self) -> None:
         self.act_visible.setChecked(True)
@@ -1067,6 +1116,7 @@ class Widget(QObject):
         if show != self.bar.isVisible():
             self.bar.setVisible(show)
         if not show:
+            self.bar.set_hot(None)
             self.hide_fly()
 
     def slide_to(self, tucked: bool) -> None:
@@ -1099,6 +1149,7 @@ class Widget(QObject):
         if self.ticks % 5 == 0 and self.bar.flashing:
             self.bar.flash_on = not self.bar.flash_on
             self.bar.update()
+            self.paint_tray()
         if self.ticks % 8 == 0:
             covered = fullscreen_over(int(self.bar.winId()))
             if covered != self.covered:
@@ -1107,12 +1158,13 @@ class Widget(QObject):
 
     # 펼침 카드
     def on_hover(self, part) -> None:
-        if part is None or part == "refresh":
+        if part is None or part in ("refresh", "min"):
             return                          # 닫는 것은 on_tick 이 조금 늦게 한다(카드로 건너갈 시간)
         if self.bar.dragging or self.menu.isVisible():
             return
         if isinstance(part, int):
             self.bar.flashing.discard(self.bar.services[part].get("id"))   # 봤으면 깜빡임 멈춤
+            self.paint_tray()
         self.draw_fly(part)
 
     def draw_fly(self, part) -> None:
@@ -1132,6 +1184,8 @@ class Widget(QObject):
     def on_click(self, part) -> None:
         if part == "refresh":
             self.refresh(True)
+        elif part == "min":
+            self.minimize()
         elif part == "all":
             self.open_url(self.cfg["url"])
         elif self.data and part < len(self.data["services"]):
@@ -1209,7 +1263,8 @@ class Widget(QObject):
         if b.height() != h:
             self.place_bar()
         b.update()
-        self.tray.setIcon(status_icon(b.overall, b.count_text))
+        self.tray_icons = (status_icon(b.overall, b.count_text), status_icon(b.overall, b.count_text, True))
+        self.paint_tray()
         if b.offline:
             tip = "연결 안 됨"
         elif not self.data:
