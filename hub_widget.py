@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QHBoxLa
                                QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.0.2"                  # release.py 가 올린다 (직접 고치지 말 것)
+VERSION = "1.0.3"                  # release.py 가 올린다 (직접 고치지 말 것)
 APP_NAME = "통합 대시보드 위젯"
 APP_ID = "HubWidget"
 EXE_NAME = "HubWidget.exe"
@@ -144,6 +144,16 @@ def fetch_status(url: str, force: bool = False) -> dict:
     except (ValueError, KeyError, TypeError):
         raise RuntimeError("통합 대시보드의 응답이 아닙니다")
     return d
+
+
+def send_ack(url: str, problems: list[tuple[str, str]]) -> dict[str, str]:
+    """(대시보드 id, 단계) 들을 '확인함' 으로 서버에 적는다. {id: 확인한 시각} 을 돌려준다."""
+    body = http_get(url + "?ack=" + ",".join(f"{i}:{lv}" for i, lv in problems), FETCH_TIMEOUT)
+    try:
+        d = json.loads(body.decode("utf-8"))
+        return {i: str(d["at"]) for i in d["acked"]}
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("통합 대시보드가 확인을 저장하지 못했습니다")
 
 
 class Job(QObject):
@@ -370,6 +380,11 @@ def level_of(s: dict) -> str:
     return s.get("level") if s.get("level") in LEVEL else "none"
 
 
+def unacked(services: list[dict]) -> list[dict]:
+    """문제가 있는데 아직 아무도 확인하지 않은 대시보드들"""
+    return [s for s in services if level_of(s) in ("warn", "bad") and not s.get("ackedAt")]
+
+
 def overall_of(data: dict | None, offline: bool) -> str:
     if offline or not data:
         return "none"
@@ -484,6 +499,7 @@ class Flyout(QWidget):
     """아이콘에 마우스를 올리면 옆에 펼쳐지는 카드."""
     W = 348
     open_url = Signal(str)
+    ack = Signal(str)                      # 확인 단추를 누른 대시보드 id
 
     def __init__(self):
         super().__init__(None, overlay_flags())
@@ -569,6 +585,16 @@ class Flyout(QWidget):
             bl.setContentsMargins(10, 7, 10, 7)
             bl.addWidget(text_label(str(s["summary"]), inner - 20, 13, lv["deep"], True))
             b.addWidget(box)
+        if s.get("ackedAt") and level in ("warn", "bad"):
+            b.addWidget(text_label(f"✓ {str(s['ackedAt'])[5:16]} 확인함 · 깜빡임 꺼짐", inner, 12, "#697386"))
+        elif level in ("warn", "bad") and not stale:
+            btn = QPushButton("확인 (모든 PC 깜빡임 끄기)")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFont(ui_font(12, True))
+            btn.setStyleSheet("QPushButton{color:#141a26;background:#fff;border:1px solid #cfd6e2;border-radius:7px;padding:5px 9px;}"
+                              "QPushButton:hover{background:#f1f4f9;}")
+            btn.clicked.connect(lambda: self.ack.emit(str(s.get("id"))))
+            b.addWidget(btn)
 
         metrics = (s.get("metrics") or [])[:3]
         if metrics:
@@ -911,7 +937,8 @@ class Widget(QObject):
         self.busy = False
         self.told: dict[str, str] = {}      # 대시보드별로 마지막에 알린 단계
         self.pending: dict[str, int] = {}   # '확인 필요' 가 몇 번째 이어지는지
-        self.alarm: set[str] = set()        # 트레이를 깜빡이게 하는 문제 (풀리거나 메뉴에서 멈출 때까지)
+        self.alarm: set[str] = set()        # 트레이를 깜빡이게 하는 문제 (풀리거나 누군가 확인할 때까지)
+        self.acked: set[str] = set()        # 서버에 '확인함' 으로 적혀 있던 문제
         self.toast_url = ""
         self.tucked = False
         self.covered = False
@@ -920,6 +947,7 @@ class Widget(QObject):
         self.bar = Bar()
         self.fly = Flyout()
         self.fly.open_url.connect(self.open_url)
+        self.fly.ack.connect(self.mute)
         self.bar.hovered.connect(self.on_hover)
         self.bar.clicked.connect(self.on_click)
         self.bar.moved.connect(self.on_moved)
@@ -939,6 +967,8 @@ class Widget(QObject):
 
         self.job = Job()
         self.job.done.connect(self.on_status)
+        self.ack_job = Job()
+        self.ack_job.done.connect(self.on_ack)
         self.upd_job = Job()
         self.upd_job.done.connect(self.on_update)
         self.upd_manual = self.upd_busy = False
@@ -984,7 +1014,7 @@ class Widget(QObject):
             return a
         add("통합 대시보드 열기", lambda: self.open_url(self.cfg["url"]))
         add("지금 다시 점검", lambda: self.refresh(True))
-        self.act_mute = add("이번 깜빡임 멈추기", self.mute)
+        self.act_mute = add("확인 (모든 PC 깜빡임 끄기)", self.mute)
         self.act_mute.setEnabled(False)
         m.addSeparator()
         self.act_visible = add("아이콘 바 보이기", lambda on: self.set_opt("visible", on), self.cfg["visible"])
@@ -1048,16 +1078,36 @@ class Widget(QObject):
         self.bar.flashing.clear()
         self.open_url(self.toast_url)
 
-    def mute(self) -> None:
-        """지금 있는 문제로는 더 깜빡이지 않는다. 새 문제가 생기거나 더 나빠지면 다시 깜빡인다."""
-        self.alarm.clear()
-        self.bar.flashing.clear()
+    def mute(self, only: str = "") -> None:
+        """지금 있는 문제(only 를 주면 그것만)를 확인한 것으로 서버에 적어 모든 PC 의 깜빡임을 끈다.
+        이 PC 는 바로, 다른 PC 는 다음 점검 때 꺼진다. 새 문제가 생기거나 더 나빠지면 다시 깜빡인다."""
+        todo = [(str(s.get("id")), level_of(s)) for s in unacked(self.bar.services) if only in ("", s.get("id"))]
+        if not todo:
+            return
+        for sid, level in todo:
+            self.told[sid] = level          # 저장이 끝나기 전에 온 점검 결과로 다시 깜빡이지 않게
+            self.alarm.discard(sid)
+            self.bar.flashing.discard(sid)
         self.bar.update()
         self.paint_tray()
+        self.ack_job.start(send_ack, self.cfg["url"], todo)
+
+    def on_ack(self, done, err) -> None:
+        if err:
+            log(f"확인 저장 실패: {err}")
+            self.say("확인을 저장하지 못해 이 PC 의 깜빡임만 껐습니다. 잠시 뒤 다시 눌러 주세요.",
+                     QSystemTrayIcon.Warning)
+            return
+        for s in self.bar.services:
+            if s.get("id") in done and level_of(s) in ("warn", "bad"):
+                s["ackedAt"] = done[s["id"]]
+        self.paint_tray()
+        if self.fly.isVisible() and self.fly.key is not None:
+            self.draw_fly(self.fly.key)
 
     def paint_tray(self) -> None:
         """문제가 풀릴 때까지 트레이 아이콘을 깜빡인다. 바의 아이콘과 달리 마우스를 올려도 멈추지 않는다."""
-        self.act_mute.setEnabled(bool(self.alarm))
+        self.act_mute.setEnabled(not self.bar.offline and bool(unacked(self.bar.services)))
         blink = self.alarm and self.bar.overall in ("warn", "bad") and not self.bar.flash_on
         icon = self.tray_icons[1 if blink else 0]
         if icon is not self.tray_now:
@@ -1229,6 +1279,17 @@ class Widget(QObject):
             sid, level = s.get("id"), level_of(s)
             if level == "none":
                 continue
+            if s.get("ackedAt"):            # 누군가 확인했다 → 알리지도 깜빡이지도 않는다
+                self.acked.add(sid)
+                self.told[sid] = level
+                self.pending.pop(sid, None)
+                self.alarm.discard(sid)
+                self.bar.flashing.discard(sid)
+                continue
+            if sid in self.acked:
+                self.acked.discard(sid)
+                if level != "ok":           # 점검 사이에 풀렸다가 다시 생겼거나 더 나빠졌다 → 새 문제로 본다
+                    self.told.pop(sid, None)
             prev = self.told.get(sid, "ok")
             if level == "warn":
                 self.pending[sid] = self.pending.get(sid, 0) + 1
