@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QHBoxLa
                                QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.0.3"                  # release.py 가 올린다 (직접 고치지 말 것)
+VERSION = "1.0.4"                  # release.py 가 올린다 (직접 고치지 말 것)
 APP_NAME = "통합 대시보드 위젯"
 APP_ID = "HubWidget"
 EXE_NAME = "HubWidget.exe"
@@ -63,6 +63,7 @@ LEVEL = {
     "ok":   {"color": "#16a34a", "mark": "✓", "label": "정상",     "soft": "#dcfce7", "deep": "#0f7a37"},
     "warn": {"color": "#f59e0b", "mark": "!", "label": "확인 필요", "soft": "#fef3c7", "deep": "#b45309"},
     "bad":  {"color": "#ef4444", "mark": "✕", "label": "이상",     "soft": "#fee2e2", "deep": "#b91c1c"},
+    "acked": {"color": "#64748b", "mark": "✓", "label": "확인함", "soft": "#f1f4f9", "deep": "#475569"},
     "none": {"color": "#94a3b8", "mark": "…", "label": "확인 중",  "soft": "#f1f4f9", "deep": "#475569"},
 }
 # 대시보드 고유 색 · 아이콘 (키 = 웹앱 SERVICES 의 id). 목록에 없는 대시보드가 늘어나도 기본 모양으로 나온다
@@ -380,15 +381,21 @@ def level_of(s: dict) -> str:
     return s.get("level") if s.get("level") in LEVEL else "none"
 
 
+def shown_level(s: dict) -> str:
+    """화면에 보일 단계. 누군가 확인한 문제는 '확인함'(회색)으로 조용히 보여 준다"""
+    level = level_of(s)
+    return "acked" if s.get("ackedAt") and level in ("warn", "bad") else level
+
+
 def unacked(services: list[dict]) -> list[dict]:
     """문제가 있는데 아직 아무도 확인하지 않은 대시보드들"""
-    return [s for s in services if level_of(s) in ("warn", "bad") and not s.get("ackedAt")]
+    return [s for s in services if shown_level(s) in ("warn", "bad")]
 
 
 def overall_of(data: dict | None, offline: bool) -> str:
     if offline or not data:
         return "none"
-    levels = [level_of(s) for s in data["services"]]
+    levels = [shown_level(s) for s in data["services"]]
     return "bad" if "bad" in levels else "warn" if "warn" in levels else "ok"
 
 
@@ -557,7 +564,7 @@ class Flyout(QWidget):
 
     def show_service(self, s: dict, stale: str) -> None:
         color, icon = LOOK.get(s.get("id"), LOOK_DEFAULT)
-        level = level_of(s)
+        level = shown_level(s)
         lv = LEVEL[level]
         b = self._begin(color, icon, str(s.get("name", "")), str(s.get("url", "")))
         inner = self.W - 26
@@ -585,8 +592,8 @@ class Flyout(QWidget):
             bl.setContentsMargins(10, 7, 10, 7)
             bl.addWidget(text_label(str(s["summary"]), inner - 20, 13, lv["deep"], True))
             b.addWidget(box)
-        if s.get("ackedAt") and level in ("warn", "bad"):
-            b.addWidget(text_label(f"✓ {str(s['ackedAt'])[5:16]} 확인함 · 깜빡임 꺼짐", inner, 12, "#697386"))
+        if level == "acked":
+            b.addWidget(text_label(f"{str(s['ackedAt'])[5:16]} 에 확인함 · 새 문제가 생기면 다시 알립니다", inner, 12, "#697386"))
         elif level in ("warn", "bad") and not stale:
             btn = QPushButton("확인 (모든 PC 깜빡임 끄기)")
             btn.setCursor(Qt.PointingHandCursor)
@@ -641,6 +648,8 @@ class Flyout(QWidget):
 
         for d in s.get("details") or []:
             dl = level_of(d)
+            if level == "acked" and dl in ("warn", "bad"):
+                dl = "acked"
             text = str(d.get("text", ""))
             if dl == "ok" and text.startswith("웹앱 응답: 정상"):
                 continue
@@ -660,7 +669,7 @@ class Flyout(QWidget):
                 b.addWidget(text_label("첫 점검 중입니다. 30초쯤 걸립니다.", inner, 13))
             return
         for s in data["services"]:
-            level = level_of(s)
+            level = shown_level(s)
             r = QHBoxLayout()
             r.setSpacing(7)
             r.addWidget(Dot(level, 16))
@@ -745,7 +754,7 @@ class Bar(QWidget):
         for i, s in enumerate(self.services):
             r = QRectF(self.tile_rect(i))
             color, icon = LOOK.get(s.get("id"), LOOK_DEFAULT)
-            level = "none" if self.offline else level_of(s)
+            level = "none" if self.offline else shown_level(s)
             if level in ("warn", "bad"):
                 lit = s.get("id") not in self.flashing or self.flash_on
                 c = QColor(LEVEL[level]["color"])
@@ -1101,7 +1110,7 @@ class Widget(QObject):
         for s in self.bar.services:
             if s.get("id") in done and level_of(s) in ("warn", "bad"):
                 s["ackedAt"] = done[s["id"]]
-        self.paint_tray()
+        self.render()
         if self.fly.isVisible() and self.fly.key is not None:
             self.draw_fly(self.fly.key)
 
@@ -1325,7 +1334,8 @@ class Widget(QObject):
         b.offline = self.fails >= OFFLINE_AFTER
         b.overall = overall_of(self.data, b.offline)
         b.services = self.data["services"] if self.data else [{"id": k} for k in LOOK]
-        problems = [s for s in b.services if level_of(s) in ("warn", "bad")]
+        problems = unacked(b.services)
+        known = sum(shown_level(s) == "acked" for s in b.services)
         b.count_text = str(len(problems)) if b.overall in ("warn", "bad") else ""
         h = b.height()
         b.resize_for(len(b.services))
@@ -1341,7 +1351,7 @@ class Widget(QObject):
         elif problems:
             tip = "\n".join(f"[{LEVEL[s['level']]['label']}] {s.get('name')}" for s in problems)
         else:
-            tip = f"{len(b.services)}개 모두 정상"
+            tip = f"새 문제 없음 (확인한 문제 {known}건)" if known else f"{len(b.services)}개 모두 정상"
         when = f" · {self.data['checkedAt'][11:16]}" if self.data else ""
         self.tray.setToolTip(f"통합 대시보드{when}\n{tip}"[:127])
 
