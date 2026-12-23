@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QHBoxLa
                                QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.0.4"                  # release.py 가 올린다 (직접 고치지 말 것)
+VERSION = "1.0.5"                  # release.py 가 올린다 (직접 고치지 말 것)
 APP_NAME = "통합 대시보드 위젯"
 APP_ID = "HubWidget"
 EXE_NAME = "HubWidget.exe"
@@ -222,11 +222,24 @@ def make_shortcuts() -> None:
         f"$s.TargetPath='{target}'; $s.Save() }}")
 
 
+AUMID = f"{APP_ID}.Widget"          # 알림 머리글 이름의 열쇠 (계정 아이디를 넣지 않는다)
+
+
+def register_app_name() -> None:
+    """알림 머리글에 AUMID 대신 APP_NAME 이 보이도록 이름을 등록한다."""
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\AppUserModelId" + "\\" + AUMID) as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
+    except OSError as e:
+        log(f"앱 이름 등록 실패: {e}")
+
+
 def register_uninstall() -> None:
     import winreg
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as k:
         for name, value in (("DisplayName", APP_NAME), ("DisplayVersion", VERSION),
-                            ("DisplayIcon", str(INSTALLED_EXE)), ("Publisher", "pengyu21"),
+                            ("DisplayIcon", str(INSTALLED_EXE)), ("Publisher", APP_NAME),
                             ("UninstallString", f'"{INSTALLED_EXE}" --uninstall')):
             winreg.SetValueEx(k, name, 0, winreg.REG_SZ, value)
         for name in ("NoModify", "NoRepair"):
@@ -1405,7 +1418,8 @@ def serve(app: QApplication, widget: Widget) -> None:
 
 
 def main() -> int:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"pengyu21.{APP_ID}")
+    register_app_name()
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(AUMID)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
